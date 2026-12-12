@@ -122,6 +122,8 @@ export interface IMsgRpcClientOptions {
   /** Subscribe (and resubscribe after reconnect/overflow) with these params. */
   watch?: WatchParams;
   sinceRowid?: number;
+  /** Don't resubscribe past an undelivered row, even if the transport saw later messages. */
+  resumeLimit?(): number | undefined;
   /** Without `sinceRowid`, seed the cursor once from the newest stored message before the first subscribe. */
   seedCursorFromTail?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -398,7 +400,8 @@ export class IMsgRpcClient {
       this.cursor = await this.tailRowid();
     }
     const params: Record<string, unknown> = { ...this.opts.watch };
-    if (this.cursor !== undefined) params.since_rowid = this.cursor;
+    const limit = this.opts.resumeLimit?.();
+    if (this.cursor !== undefined) params.since_rowid = Math.min(this.cursor, limit ?? this.cursor);
     const result = await this.request<{ subscription?: unknown }>("watch.subscribe", params);
     this.subscription = typeof result?.subscription === "number" ? result.subscription : undefined;
   }

@@ -401,6 +401,41 @@ test("watch cursor is seeded from the tail, persisted after commit, and resumed 
   await until(() => savedCursor(fake.dir) === 601);
 });
 
+test("a failed ingress commit stays replayable across reconnect and restart despite a later commit", async (t) => {
+  const { fake, host, adapter, notify, dispatches } = await adapterFixture(t);
+  const missed = dm({ id: 600, text: "missed" });
+  const later = dm({ id: 601, text: "later" });
+  const commit = host.commitIngress;
+  let failures = 0;
+  host.commitIngress = (input) => {
+    if (input.displayText === "denied") throw new Error("Turn denied by permissions.deny");
+    if (input.displayText === "missed" && failures < 2) {
+      failures++;
+      throw new Error("database is locked");
+    }
+    return commit(input);
+  };
+  await notify(dm({ id: 599, text: "denied" }));
+  await until(() => savedCursor(fake.dir) === 599, "a policy denial is a terminal drop");
+  await notify(missed);
+  await notify(later);
+  await until(() => dispatches.length === 1);
+  fake.scenario({ backlog: [missed, later] });
+  await adapter.rpc.request("fake.crash").catch(() => {});
+  await until(() => fake.calls("watch.subscribe").length === 2);
+  assert.equal(fake.calls("watch.subscribe")[1].params.since_rowid, 599);
+  await until(() => failures === 2, "retried after reconnect");
+  await adapter.stop();
+  assert.equal(savedCursor(fake.dir), 599);
+
+  const restarted = new IMessageAdapter(host);
+  own(() => restarted.stop());
+  await restarted.start();
+  await until(() => savedCursor(fake.dir) === 601);
+  await restarted.stop();
+  assert.deepEqual(dispatches.map(({ prompt }) => prompt), ["later", "missed"]);
+});
+
 test("stop() unsubscribes first, lets an in-flight turn reply, then closes imsg", async (t) => {
   const { fake, notify, controls, adapter, dispatches, warnings } = await adapterFixture(t);
   const release = Promise.withResolvers<void>();

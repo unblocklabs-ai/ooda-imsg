@@ -134,7 +134,7 @@ export class IMessageAdapter implements OodaMedium {
   private cfg: IMessageConfig;
   private client?: IMsgRpcClient;
   private running = false;
-  /** Durable watch cursor: never past a new row that is still being committed. */
+  /** Durable watch cursor: never past an in-flight or failed ingress. */
   private cursor?: number;
   private cursorPath?: string;
   private cursorEpoch = 0;
@@ -224,6 +224,7 @@ export class IMessageAdapter implements OodaMedium {
         ...(cfg.convertAttachments && { convert_attachments: true }),
       },
       sinceRowid: this.cursor,
+      resumeLimit: () => this.pendingLimit(),
       seedCursorFromTail: this.cursor === undefined,
       spawnImpl: this.spawnImpl,
       logger: this.host.logger,
@@ -291,22 +292,34 @@ export class IMessageAdapter implements OodaMedium {
   }
 
   /** Edits and unsends never move the cursor; a new row moves it only once handled (committed or dropped). */
-  private ingest(cfg: IMessageConfig, msg: IMsgMessage, type?: string): Promise<void> {
+  private async ingest(cfg: IMessageConfig, msg: IMsgMessage, type?: string): Promise<void> {
     const kind = type ?? msg.type;
     if (kind === "edited" || kind === "unsent" || typeof msg.id !== "number") return this.receive(cfg, msg, type);
     const row = msg.id;
     const epoch = this.cursorEpoch;
     this.rows.add(row);
     this.seenRow = Math.max(this.seenRow ?? row, row);
-    return this.receive(cfg, msg, type).finally(() => {
-      if (epoch !== this.cursorEpoch) return;
-      this.rows.delete(row);
-      this.advanceCursor();
-    });
+    try {
+      await this.receive(cfg, msg, type);
+    } catch (error) {
+      // The host rejects denied principals before writing a receipt. That is a terminal policy drop.
+      if (!(error instanceof Error && error.message === "Turn denied by permissions.deny")) {
+        // Keep this row pending until replay succeeds, even when the initial tail couldn't be seeded.
+        if (epoch === this.cursorEpoch) this.advanceCursor();
+        throw error;
+      }
+    }
+    if (epoch !== this.cursorEpoch) return;
+    this.rows.delete(row);
+    this.advanceCursor();
+  }
+
+  private pendingLimit(): number | undefined {
+    return this.rows.size ? Math.min(...this.rows) - 1 : undefined;
   }
 
   private advanceCursor(): void {
-    const safe = this.rows.size ? Math.min(...this.rows) - 1 : this.seenRow;
+    const safe = this.pendingLimit() ?? this.seenRow;
     const path = this.cursorPath;
     if (safe === undefined || !path || (this.cursor !== undefined && safe <= this.cursor)) return;
     this.cursor = safe;

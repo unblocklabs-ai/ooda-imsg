@@ -99,14 +99,15 @@ test("timeouts and aborts distinguish not_started from may_have_completed; 0 dis
     error instanceof IMsgRpcError && error.disposition === "not_started" && /not connected/.test(error.message));
   await rpc.start();
 
-  const timedOut = await rpc.request("chats.list", {}, { timeoutMs: 20 }).catch((error: unknown) => error);
+  rpc.configure({ timeoutMs: 20 });
+  const timedOut = await rpc.request("chats.list", { limit: 1 }).catch((error: unknown) => error);
   assert.ok(timedOut instanceof IMsgRpcError);
   assert.equal(timedOut.code, undefined);
   assert.equal(timedOut.disposition, "may_have_completed");
   assert.equal(timedOut.data?.transport, "timeout");
 
-  const unlimited = await rpc.request<{ chats: unknown[] }>("chats.list", {}, { timeoutMs: 0 });
-  assert.ok(Array.isArray(unlimited.chats), "late response for the timed-out id is ignored; unlimited request succeeds");
+  const unlimited = await rpc.request<{ chats: unknown[] }>("chats.list", { limit: 2 }, { timeoutMs: 0 });
+  assert.equal(unlimited.chats.length, 2, "the late single-chat response belongs to the timed-out request");
 
   const before = new AbortController();
   before.abort();
