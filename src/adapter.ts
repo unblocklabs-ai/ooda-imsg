@@ -154,7 +154,7 @@ export class IMessageAdapter implements OodaMedium {
 
   /** The live RPC client. */
   get rpc(): IMsgRpcClient {
-    if (!this.client) throw new Error("iMessage adapter is not started");
+    if (!this.client) throw new Error(this.running ? "iMessage RPC client unavailable" : "iMessage adapter is not started");
     return this.client;
   }
 
@@ -184,8 +184,9 @@ export class IMessageAdapter implements OodaMedium {
       const previous = this.cfg;
       this.cfg = next;
       const client = this.client;
-      if (!client) return;
-      if (!needsReconnect(previous, next)) {
+      if (!this.running) return;
+      const reconnectRequired = needsReconnect(previous, next);
+      if (client && !reconnectRequired) {
         client.configure({
           timeoutMs: next.rpcTimeoutMs, shutdownTimeoutMs: next.shutdownTimeoutMs,
           reconnect: { minMs: next.reconnectMinMs, maxMs: next.reconnectMaxMs },
@@ -198,6 +199,7 @@ export class IMessageAdapter implements OodaMedium {
         try {
           await this.connect(next);
         } catch (error) {
+          if (!client && !reconnectRequired) throw error;
           this.cfg = previous;
           await this.connect(previous).catch((restoreError: unknown) =>
             this.host.logger.error("iMessage connection could not be restored after config reload", { error: errorMessage(restoreError) }));
@@ -210,8 +212,8 @@ export class IMessageAdapter implements OodaMedium {
       } finally {
         this.reloading = null;
       }
-      // Turns skipped while another scope was live stay pending; replay them now that this scope is back.
-      if (connectionScope(previous) !== connectionScope(next)) this.recoverIngress(next);
+      // Turns skipped while another scope was live or while disconnected stay pending; replay them now.
+      if (!client || connectionScope(previous) !== connectionScope(next)) this.recoverIngress(next);
     });
   }
 
@@ -286,7 +288,7 @@ export class IMessageAdapter implements OodaMedium {
   private async liveClient(expectedScope: string, signal?: AbortSignal): Promise<IMsgRpcClient> {
     if (await this.settledScope(signal) !== expectedScope) throw new Error("iMessage account or database changed");
     const deadline = Date.now() + this.cfg.reconnectWaitMs;
-    while (this.running && !this.client?.connected && Date.now() < deadline && !signal?.aborted) await delay(25);
+    while (this.running && this.client && !this.client.connected && Date.now() < deadline && !signal?.aborted) await delay(25);
     if (await this.settledScope(signal) !== expectedScope) throw new Error("iMessage account or database changed");
     return this.rpc;
   }
@@ -518,9 +520,9 @@ export class IMessageAdapter implements OodaMedium {
     const channelId = principal.channelId;
     if (!channelId) throw new Error("iMessage turn is missing its chat");
     const reply = { replyTo: replyToMode === "off" ? undefined : principal.messageId, replyToEveryChunk: replyToMode === "all" };
-    // A queued turn whose account or database was switched away stays pending for that scope's next connection.
-    if (await this.settledScope() !== expectedScope) {
-      this.host.logger.warn("iMessage queued turn skipped: account or database changed; it stays pending for that scope",
+    // A queued turn whose account/database changed or whose connection was lost stays pending for recovery.
+    if (await this.settledScope() !== expectedScope || !this.client) {
+      this.host.logger.warn("iMessage queued turn skipped: account, database, or connection unavailable; it stays pending for recovery",
         { sessionId, eventId: request.ingressEventId });
       return;
     }

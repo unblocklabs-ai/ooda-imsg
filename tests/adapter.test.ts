@@ -400,6 +400,26 @@ for (const reconnectWaitMs of [undefined, 0]) test(`a reply waits for a failed a
   assert.equal(intents[0].target.accountId, "default");
 });
 
+test("after reload and rollback both fail, sends fail promptly and reloading the previous config restores replies", async (t) => {
+  const config = { ...BASE_CONFIG, reconnectWaitMs: 5_000 };
+  const { fake, adapter, notify, controls } = await adapterFixture(t, config);
+  fake.scenario({ errors: { initialize: { code: -32000, message: "outage" } } });
+  await assert.rejects(adapter.onConfigReload({ ...config, accountId: "other" }), /outage/);
+  assert.equal(adapter.config.accountId, "default");
+  assert.equal(fake.calls("initialize").length, 3, "startup, reload and rollback");
+
+  const started = Date.now();
+  await assert.rejects(adapter.send(DM_CHANNEL, { text: "offline" }), /RPC client unavailable/);
+  assert.ok(Date.now() - started < 500, "no client to wait for");
+
+  fake.scenario({ errors: {} });
+  await adapter.onConfigReload(config);
+  controls.dispatch = async () => ({ text: "back online" });
+  await notify(dm());
+  await until(() => writes(fake).length === 1, "reply after recovery");
+  assert.equal(writes(fake)[0].params.text, "back online");
+});
+
 test("aborted sends and deliveries stop waiting on a stuck account switch", async (t) => {
   const { fake, adapter } = await adapterFixture(t);
   fake.scenario({ delays: { initialize: 500 } });
