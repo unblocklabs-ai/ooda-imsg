@@ -5,8 +5,10 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { OodaMedium, OodaTool } from "@unblocklabs/ooda-sdk";
-import plugin, { IMessageAdapter, IMessagePostUncertainError } from "@unblocklabs/ooda-imsg";
-import { BASE_CONFIG, DM_CHANNEL, GROUP_CHANNEL, adapterFixture, dm, fakeImsg, group, hostFixture, own, until, writes } from "./helpers.ts";
+import plugin, { IMessageAdapter, IMessagePostUncertainError, createIMessageTools } from "@unblocklabs/ooda-imsg";
+import {
+  BASE_CONFIG, DM_CHANNEL, GROUP_CHANNEL, adapterFixture, dm, fakeImsg, group, hostFixture, own, toolContext, until, writes,
+} from "./helpers.ts";
 
 const RICH_UNCERTAIN = { code: -32001, message: "bridge send unconfirmed", data: { disposition: "may_have_completed", retry_safe: false } };
 const RICH_NOT_STARTED = { code: -32002, message: "bridge not ready", data: { disposition: "not_started", retry_safe: true } };
@@ -126,6 +128,15 @@ test("typing starts, refreshes and stops around the turn; read receipts are opt-
   const sendIndex = fake.calls().findIndex((call) => call.method === "send.rich");
   assert.ok(stopIndex < sendIndex, "typing stops before the reply is sent");
   assert.deepEqual(fake.calls("read").map((call) => call.params), [{ chat_guid: DM_CHANNEL }]);
+});
+
+test("stalled typing stops do not block replies or the next turn in the same chat", async (t) => {
+  const { fake, notify } = await adapterFixture(t, {}, { delays: { typing: 2_000 } });
+  await notify(dm({ text: "first" }));
+  await notify(dm({ text: "second" }));
+  await until(() => writes(fake).length === 2, "both replies before typing acknowledgements", 1_000);
+  assert.deepEqual(fake.calls().filter(({ method }) => method === "typing" || method === "send.rich")
+    .map(({ params }) => params.typing ?? params.text), [true, false, "echo: first", true, false, "echo: second"]);
 });
 
 test("typing failures never break a turn, and typingIndicators: false disables it", async (t) => {
@@ -307,6 +318,136 @@ test("hot reload applies policy live and reconnects (cursor kept) only for watch
   assert.equal(adapter.config.watchBufferLimit, 1024);
 });
 
+for (const change of [{ accountId: "other" }, { dbPath: "/other/chat.db" }]) {
+  test(`changing ${Object.keys(change)[0]} blocks in-flight and queued replies`, async (t) => {
+    const { fake, notify, controls, adapter, committed, dispatches } = await adapterFixture(t);
+    const release = Promise.withResolvers<void>();
+    controls.dispatch = async () => { await release.promise; return { text: "private" }; };
+    await notify(dm());
+    await notify(dm());
+    await until(() => committed.size === 2 && fake.calls("typing").length === 1);
+    await adapter.onConfigReload({ ...BASE_CONFIG, ...change });
+    release.resolve();
+    await adapter.stop();
+    assert.deepEqual(writes(fake), []);
+    assert.equal(fake.calls("typing").length, 1, "no typing on the replacement connection");
+    assert.equal(dispatches.length, 1, "the queued turn is skipped before dispatch, leaving its ingress pending");
+  });
+}
+
+test("rows draining from the old child during an account switch keep its account", async (t) => {
+  const { fake, adapter, committed, dispatches } = await adapterFixture(t, {}, { delays: { "fake.notify": 150 } });
+  const old = adapter.rpc;
+  const message = dm({ text: "late row" });
+  const drained = old.request("fake.notify", { method: "message", params: { message } }).catch(() => {});
+  const reload = adapter.onConfigReload({ ...BASE_CONFIG, accountId: "other" });
+  await until(() => adapter.config.accountId === "other");
+  await reload;
+  await drained;
+  await until(() => committed.size === 1, "drained row committed");
+  await adapter.stop();
+  const [ingress] = committed.values();
+  assert.equal(ingress.eventKey, `imessage:default:${message.guid}`);
+  assert.equal(ingress.recoveryMeta?.accountId, "default");
+  assert.equal(dispatches.length, 0, "never dispatched on the replacement account");
+  assert.deepEqual(writes(fake), []);
+});
+
+test("an in-flight turn's tool sends and bridge calls never cross to the replacement account", async (t) => {
+  const { fake, notify, controls, adapter } = await adapterFixture(t);
+  const tools = new Map(createIMessageTools(adapter).map((tool) => [tool.name, tool]));
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const outcomes: string[] = [];
+  const attempt = (name: string, params: Record<string, unknown>, sessionId: string) =>
+    tools.get(name)!.execute(params, toolContext({ sessionId })).then(() => `${name}: ok`, (error: Error) => `${name}: ${error.message}`);
+  controls.dispatch = async (input) => {
+    started.resolve();
+    await release.promise;
+    outcomes.push(await attempt("imsg_send", { text: "leak" }, input.sessionId));
+    outcomes.push(await attempt("imsg_react", { kind: "love" }, input.sessionId));
+    outcomes.push(await attempt("imsg_read", {}, input.sessionId));
+    return { noReply: true };
+  };
+  await notify(dm());
+  await started.promise;
+  await adapter.onConfigReload({ ...BASE_CONFIG, accountId: "other" });
+  release.resolve();
+  await adapter.stop();
+  assert.deepEqual(outcomes, [
+    "imsg_send: iMessage account or database changed",
+    "imsg_react: iMessage account or database changed",
+    "imsg_read: iMessage account or database changed",
+  ]);
+  assert.deepEqual(writes(fake), []);
+  assert.deepEqual([...fake.calls("tapback"), ...fake.calls("read")], []);
+});
+
+for (const reconnectWaitMs of [undefined, 0]) test(`a reply waits for a failed account switch to roll back (reconnectWaitMs ${reconnectWaitMs ?? "default"})`, async (t) => {
+  const { fake, notify, controls, adapter, dispatches, intents } = await adapterFixture(t, { reconnectWaitMs });
+  const release = Promise.withResolvers<void>();
+  controls.dispatch = async () => { await release.promise; return { text: "restored" }; };
+  await notify(dm());
+  await until(() => dispatches.length === 1);
+  fake.scenario({ delays: { "watch.unsubscribe": 200 } }); // Hold the reload in flight while the reply is released.
+  // The rejected config's reconnectWaitMs must not cut the wait short.
+  const reload = assert.rejects(adapter.onConfigReload({ ...BASE_CONFIG, reconnectWaitMs, accountId: "other", cliPath: "/nonexistent/imsg" }));
+  await until(() => adapter.config.accountId === "other", "reload begins");
+  release.resolve();
+  await reload;
+  await adapter.stop();
+  assert.deepEqual(writes(fake).map(({ params }) => params.text), ["restored"]);
+  assert.equal(intents[0].target.accountId, "default");
+});
+
+test("aborted sends and deliveries stop waiting on a stuck account switch", async (t) => {
+  const { fake, adapter } = await adapterFixture(t);
+  fake.scenario({ delays: { initialize: 500 } });
+  const reload = adapter.onConfigReload({ ...BASE_CONFIG, accountId: "other" });
+  await until(() => fake.calls("initialize").length === 2, "replacement handshake stalls");
+  const controller = new AbortController();
+  const started = Date.now();
+  const attempts = [
+    adapter.deliver({ channelId: DM_CHANNEL }, "stuck", { signal: controller.signal }),
+    adapter.send(DM_CHANNEL, { text: "stuck" }, undefined, controller.signal),
+  ];
+  controller.abort();
+  for (const attempt of attempts) await assert.rejects(attempt, { name: "AbortError" });
+  assert.ok(Date.now() - started < 300, "aborted before the reload settled");
+  await reload;
+  assert.deepEqual(writes(fake), []);
+});
+
+for (const returnWhileQueued of [false, true]) {
+  test(`A->B->A ${returnWhileQueued ? "runs a still-queued turn once" : "replays a queued turn skipped on B"}`, async (t) => {
+    const { fake, notify, controls, adapter, committed, dispatches, pendingIngress, warnings } = await adapterFixture(t);
+    const release = Promise.withResolvers<void>();
+    controls.dispatch = async (input) => {
+      if (input.prompt === "first") await release.promise;
+      return { text: `echo: ${input.prompt}` };
+    };
+    await notify(dm({ text: "first" }));
+    await notify(dm({ text: "second" }));
+    await until(() => committed.size === 2 && dispatches.length === 1);
+    const second = [...committed.values()][1];
+    pendingIngress.push({ // The host keeps the undispatched turn pending.
+      eventId: `event:${second.eventKey}`, sessionId: second.sessionId, sessionKey: second.sessionKey, conversationId: "conversation",
+      seq: 2, prompt: second.prompt, occurredAt: 0, principal: second.principal, recoveryMeta: second.recoveryMeta,
+    });
+    await adapter.onConfigReload({ ...BASE_CONFIG, accountId: "other" });
+    if (!returnWhileQueued) {
+      release.resolve();
+      await until(() => warnings.some((text) => /queued turn skipped/.test(text)), "skip warning");
+    }
+    await adapter.onConfigReload({ ...BASE_CONFIG });
+    release.resolve();
+    await until(() => dispatches.length === 2 && writes(fake).some(({ params }) => params.text === "echo: second"));
+    await delay(50);
+    assert.deepEqual(dispatches.map((input) => input.prompt), ["first", "second"]);
+    assert.equal(writes(fake).filter(({ params }) => params.text === "echo: second").length, 1);
+  });
+}
+
 test("deliver and previewDelivery resolve aliases, honor native options and record intents for known sessions", async (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), "imsg-deliver-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -408,6 +549,7 @@ test("a failed ingress commit stays replayable across reconnect and restart desp
   const commit = host.commitIngress;
   let failures = 0;
   host.commitIngress = (input) => {
+    if (input.displayText === "typed denial") throw { code: "INGRESS_DENIED" };
     if (input.displayText === "denied") throw new Error("Turn denied by permissions.deny");
     if (input.displayText === "missed" && failures < 2) {
       failures++;
@@ -415,6 +557,8 @@ test("a failed ingress commit stays replayable across reconnect and restart desp
     }
     return commit(input);
   };
+  await notify(dm({ id: 598, text: "typed denial" }));
+  await until(() => savedCursor(fake.dir) === 598, "a typed denial is a terminal drop");
   await notify(dm({ id: 599, text: "denied" }));
   await until(() => savedCursor(fake.dir) === 599, "a policy denial is a terminal drop");
   await notify(missed);

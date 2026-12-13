@@ -5,7 +5,7 @@ import type { JsonSchemaObject, OodaTool, ToolCallContext, ToolExecutionResult }
 import { parseService, type IMessageAdapter } from "./adapter.js";
 import { expandHome } from "./config.js";
 import { isNotStarted } from "./outbound.js";
-import { resolveImsgBinary } from "./rpc.js";
+import { resolveImsgBinary, type IMsgRpcClient } from "./rpc.js";
 import { buildChatSelectorParams, normalizeHandle, parseIMessageTarget, targetChannelId, type IMessageTarget } from "./targets.js";
 import type { IMsgChat } from "./types.js";
 
@@ -109,16 +109,19 @@ export function createIMessageTools(adapter: IMessageAdapter): OodaTool[] {
     }
   }
 
-  async function call(method: string, params: Record<string, unknown>, ctx: ToolCallContext, mutation = false) {
+  /** Calls imsg over the connection of the session's in-flight turn, so a reload never redirects it to another account. */
+  async function call(method: string, params: Record<string, unknown>, ctx: ToolCallContext, mutation = false, client?: IMsgRpcClient) {
+    client ??= await adapter.clientFor(ctx.sessionId, ctx.signal);
     const timeoutMs = mutation ? cfg().sendTimeoutMs : cfg().rpcTimeoutMs;
-    return await adapter.rpc.request<Record<string, unknown> | null>(method, defined(params), { timeoutMs, signal: ctx.signal }) ?? {};
+    return await client.request<Record<string, unknown> | null>(method, defined(params), { timeoutMs, signal: ctx.signal }) ?? {};
   }
 
   /** A bridge mutation whose watch echo (tapback row, edit update) must never start a turn. */
   async function mutate(method: string, params: Record<string, unknown>, ctx: ToolCallContext, fingerprint: string) {
+    const client = await adapter.clientFor(ctx.sessionId, ctx.signal); // Before arming, so a scope change leaves no stale echo.
     const echo = adapter.expectEcho(fingerprint);
     try {
-      const result = await call(method, params, ctx, true);
+      const result = await call(method, params, ctx, true, client);
       echo.sent(typeof result.guid === "string" ? result.guid : undefined);
       return result;
     } catch (error) {

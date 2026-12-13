@@ -42,7 +42,7 @@
     "release:check": "node scripts/check-release-version.mjs"
   },
   "dependencies": {
-    "@unblocklabs/ooda-sdk": "^0.0.38"
+    "@unblocklabs/ooda-sdk": "^0.0.44"
   },
   "devDependencies": {
     "@types/node": "22.20.5",

@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { errorMessage, isRecord, isSilentReply, startTimer } from "@unblocklabs/ooda-sdk";
+import { errorMessage, isIngressDeniedError, isRecord, isSilentReply, KeyedQueue, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type {
   DispatchAcceptedTurnInput, InboundAttachment, InboundImage, MediumDeliveryOptions, MediumDeliveryTarget,
   OodaHostContext, OodaMedium, SignalInput,
@@ -23,21 +23,6 @@ const SOURCE = "ooda-imsg";
 const SILENT_REPLY_HINT = "[iMessage: You were not mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
 const REPLY_MODES: readonly ReplyToMode[] = ["all", "first", "off"];
 const SERVICES: readonly IMessageService[] = ["auto", "imessage", "sms"];
-
-class SerialByKey {
-  private readonly tails = new Map<string, Promise<void>>();
-
-  async run(key: string, fn: () => Promise<void>): Promise<void> {
-    const next = (this.tails.get(key) ?? Promise.resolve()).then(fn);
-    const tail = next.catch(() => {});
-    this.tails.set(key, tail);
-    try {
-      await next;
-    } finally {
-      if (this.tails.get(key) === tail) this.tails.delete(key);
-    }
-  }
-}
 
 /** Insertion-ordered map that evicts its oldest entries beyond `max` (0 = unbounded). */
 class Recent<V> extends Map<string, V> {
@@ -117,6 +102,10 @@ class SentEchoes {
 
 type Dispatch = DispatchAcceptedTurnInput & { cleanUserText: string };
 
+function connectionScope(cfg: IMessageConfig): string {
+  return `${cfg.accountId}\0${resolve(cfg.dbPath ?? join(homedir(), "Library/Messages/chat.db"))}`;
+}
+
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
@@ -142,12 +131,18 @@ export class IMessageAdapter implements OodaMedium {
   private readonly rows = new Set<number>();
   private saving = Promise.resolve();
   private readonly spawnImpl?: SpawnImpl;
-  private readonly lifecycle = new SerialByKey();
-  private readonly ingress = new SerialByKey();
-  private readonly turns = new SerialByKey();
+  private readonly lifecycle = new KeyedQueue();
+  private readonly ingress = new KeyedQueue();
+  private readonly turns = new KeyedQueue();
+  /** Ingress events queued or running in `turns`, so recovery never runs one twice. */
+  private readonly queuedTurns = new Set<string>();
   private readonly pending = new Set<Promise<void>>();
   private readonly echoes = new SentEchoes();
   private readonly delivered = new Recent<IMsgSendResult>();
+  /** Set while a reconnecting reload may still roll `cfg` back; scope checks wait it out. */
+  private reloading: Promise<void> | null = null;
+  /** Connection scope each in-flight turn was accepted on, so its tool calls never cross accounts. */
+  private readonly activeTurnScopes = new Map<string, string>();
 
   constructor(host: OodaHostContext, deps: { spawnImpl?: SpawnImpl } = {}) {
     this.host = host;
@@ -164,7 +159,7 @@ export class IMessageAdapter implements OodaMedium {
   }
 
   start(): Promise<void> {
-    return this.lifecycle.run(this.id, async () => {
+    return this.lifecycle.enqueue(this.id, async () => {
       if (this.client) return;
       await this.connect(this.cfg);
       this.running = true;
@@ -174,7 +169,7 @@ export class IMessageAdapter implements OodaMedium {
 
   /** Unsubscribes first so no new turns enter, lets in-flight turns reply, then closes imsg. */
   stop(): Promise<void> {
-    return this.lifecycle.run(this.id, async () => {
+    return this.lifecycle.enqueue(this.id, async () => {
       await this.client?.unwatch();
       await this.drain(this.cfg.stopDrainTimeoutMs);
       this.running = false;
@@ -184,7 +179,7 @@ export class IMessageAdapter implements OodaMedium {
   }
 
   onConfigReload(raw: Record<string, unknown>): Promise<void> {
-    return this.lifecycle.run(this.id, async () => {
+    return this.lifecycle.enqueue(this.id, async () => {
       const next = normalizeIMessageConfig(raw);
       const previous = this.cfg;
       this.cfg = next;
@@ -197,21 +192,32 @@ export class IMessageAdapter implements OodaMedium {
         });
         return;
       }
-      // In-flight turns keep running; their sends wait up to reconnectWaitMs for the new client.
-      await this.disconnect();
+      // In-flight turns keep running; their sends wait for the reload, then up to reconnectWaitMs for the new client.
+      const switching = (async () => {
+        await this.disconnect();
+        try {
+          await this.connect(next);
+        } catch (error) {
+          this.cfg = previous;
+          await this.connect(previous).catch((restoreError: unknown) =>
+            this.host.logger.error("iMessage connection could not be restored after config reload", { error: errorMessage(restoreError) }));
+          throw error;
+        }
+      })();
+      this.reloading = switching.catch(() => {});
       try {
-        await this.connect(next);
-      } catch (error) {
-        this.cfg = previous;
-        await this.connect(previous).catch((restoreError: unknown) =>
-          this.host.logger.error("iMessage connection could not be restored after config reload", { error: errorMessage(restoreError) }));
-        throw error;
+        await switching;
+      } finally {
+        this.reloading = null;
       }
+      // Turns skipped while another scope was live stay pending; replay them now that this scope is back.
+      if (connectionScope(previous) !== connectionScope(next)) this.recoverIngress(next);
     });
   }
 
   private async connect(cfg: IMessageConfig): Promise<void> {
     await this.useCursorFor(cfg);
+    const scope = connectionScope(cfg);
     const client = new IMsgRpcClient({
       cliPath: resolveImsgBinary(cfg.cliPath) ?? cfg.cliPath,
       dbPath: cfg.dbPath,
@@ -229,8 +235,10 @@ export class IMessageAdapter implements OodaMedium {
       spawnImpl: this.spawnImpl,
       logger: this.host.logger,
       onMessage: (message, notification) => {
-        // Read the config at arrival so a reload applies to the next message.
-        void this.track(this.ingest(this.cfg, message, notification.type), "iMessage ingress handling failed");
+        // Read the config at arrival so a reload applies to the next message, but rows draining from a child whose
+        // account or database was swapped out keep that connection's identity.
+        const live = this.cfg;
+        void this.track(this.ingest(connectionScope(live) === scope ? live : cfg, message, notification.type), "iMessage ingress handling failed");
       },
       onLifecycle: (event, detail) => this.lifecycleSignal(event, detail),
     });
@@ -264,17 +272,34 @@ export class IMessageAdapter implements OodaMedium {
     if (!drained) this.host.logger.warn("iMessage stop stopped waiting for in-flight turns", { pending: this.pending.size, stopDrainTimeoutMs: timeoutMs });
   }
 
-  /** The live client, waiting up to `reconnectWaitMs` (0 = not at all) while a reload or reconnect finishes. */
-  private async liveClient(waitMs: number, signal?: AbortSignal): Promise<IMsgRpcClient> {
-    const deadline = Date.now() + waitMs;
+  private currentScope(): string {
+    return connectionScope(this.cfg);
+  }
+
+  /** The scope once any in-flight reload has switched or rolled back, never a provisional one. */
+  private async settledScope(signal?: AbortSignal): Promise<string> {
+    while (this.reloading) await raceAbort(this.reloading, signal);
+    return this.currentScope();
+  }
+
+  /** The live client for `expectedScope`, after any reload settles and up to `reconnectWaitMs` (0 = not at all) of reconnect. */
+  private async liveClient(expectedScope: string, signal?: AbortSignal): Promise<IMsgRpcClient> {
+    if (await this.settledScope(signal) !== expectedScope) throw new Error("iMessage account or database changed");
+    const deadline = Date.now() + this.cfg.reconnectWaitMs;
     while (this.running && !this.client?.connected && Date.now() < deadline && !signal?.aborted) await delay(25);
+    if (await this.settledScope(signal) !== expectedScope) throw new Error("iMessage account or database changed");
     return this.rpc;
+  }
+
+  /** The client for a tool call: bound to the scope of the session's in-flight turn when there is one. */
+  async clientFor(sessionId?: string, signal?: AbortSignal): Promise<IMsgRpcClient> {
+    const scope = sessionId === undefined ? undefined : this.activeTurnScopes.get(sessionId);
+    return scope === undefined ? this.rpc : this.liveClient(scope, signal);
   }
 
   /** One cursor file per account and database, under the host state dir. */
   private async useCursorFor(cfg: IMessageConfig): Promise<void> {
-    const db = resolve(cfg.dbPath ?? join(homedir(), "Library/Messages/chat.db"));
-    const hash = createHash("sha256").update(`${cfg.accountId}\0${db}`).digest("hex").slice(0, 16);
+    const hash = createHash("sha256").update(connectionScope(cfg)).digest("hex").slice(0, 16);
     const path = join(this.host.stateDir, `imessage-cursor-${hash}.json`);
     if (path === this.cursorPath) return;
     await this.saving;
@@ -303,7 +328,7 @@ export class IMessageAdapter implements OodaMedium {
       await this.receive(cfg, msg, type);
     } catch (error) {
       // The host rejects denied principals before writing a receipt. That is a terminal policy drop.
-      if (!(error instanceof Error && error.message === "Turn denied by permissions.deny")) {
+      if (!isIngressDeniedError(error)) {
         // Keep this row pending until replay succeeds, even when the initial tail couldn't be seeded.
         if (epoch === this.cursorEpoch) this.advanceCursor();
         throw error;
@@ -333,15 +358,26 @@ export class IMessageAdapter implements OodaMedium {
   }
 
   private recoverIngress(cfg: IMessageConfig): void {
+    const scope = connectionScope(cfg);
     const pending = this.host.listPendingIngress?.(this.id, { accountId: cfg.accountId }) ?? [];
     for (const item of pending.toSorted((a, b) => a.seq - b.seq)) {
       const meta = item.recoveryMeta ?? {};
       const replyToMode = REPLY_MODES.find((mode) => mode === meta.replyToMode) ?? "off";
-      void this.track(this.turns.run(item.sessionId, () => this.runReply({
+      this.queueTurn({
         sessionId: item.sessionId, ingressEventId: item.eventId, sessionKey: item.sessionKey, prompt: item.prompt,
         principal: item.principal, cleanUserText: typeof meta.cleanUserText === "string" ? meta.cleanUserText : item.prompt,
-      }, replyToMode)), "iMessage pending ingress recovery failed");
+      }, replyToMode, scope, "iMessage pending ingress recovery failed");
     }
+  }
+
+  private queueTurn(request: Dispatch, replyToMode: ReplyToMode, scope: string, description: string): void {
+    const key = request.ingressEventId;
+    if (key !== undefined) {
+      if (this.queuedTurns.has(key)) return;
+      this.queuedTurns.add(key);
+    }
+    const run = this.turns.enqueue(request.sessionId, () => this.runReply(request, replyToMode, scope));
+    void this.track(run.finally(() => key !== undefined && this.queuedTurns.delete(key)), description);
   }
 
   private track(task: Promise<void>, description: string): Promise<void> {
@@ -356,7 +392,7 @@ export class IMessageAdapter implements OodaMedium {
     if (!classified) return;
     const route = classified.kind === "turn" || classified.kind === "reaction" ? classified.route : undefined;
     // Turn routes enqueue synchronously so commits keep arrival order per session.
-    const committed = route && this.ingress.run(route.sessionKey, () => this.commit(cfg, msg, route));
+    const committed = route && this.ingress.enqueue(route.sessionKey, () => this.commit(cfg, msg, route));
     const signal = classified.kind === "turn" ? undefined : this.messageSignal(cfg, classified.kind, classified.origin, msg);
     await Promise.all([committed, signal]); // Await together so a failed commit is never an unhandled rejection.
   }
@@ -382,11 +418,12 @@ export class IMessageAdapter implements OodaMedium {
       recoveryMeta: { cleanUserText, replyToMode, accountId: cfg.accountId, channelId, messageId: principal.messageId, chatType: route.chatType },
     });
     if (!receipt.accepted) return;
-    if (cfg.sendReadReceipts) void this.bestEffort("read", channelId);
+    const scope = connectionScope(cfg);
+    if (cfg.sendReadReceipts) void this.bestEffort("read", channelId, scope);
     const { sessionId, eventId } = receipt;
-    void this.track(this.turns.run(sessionId, () => this.runReply({
+    this.queueTurn({
       sessionId, ingressEventId: eventId, sessionKey, prompt, cleanUserText, principal, images,
-    }, replyToMode)), "iMessage turn handling failed");
+    }, replyToMode, scope, "iMessage turn handling failed");
   }
 
   private async enrich(cfg: IMessageConfig, msg: IMsgMessage) {
@@ -445,10 +482,10 @@ export class IMessageAdapter implements OodaMedium {
     }
   }
 
-  private async bestEffort(method: "read" | "typing", channelId: string, extra: Record<string, unknown> = {}): Promise<void> {
+  private async bestEffort(method: "read" | "typing", channelId: string, expectedScope: string, extra: Record<string, unknown> = {}): Promise<void> {
     const client = this.client;
     const cfg = this.cfg;
-    if (!client?.supports(method)) return;
+    if (!client?.supports(method) || connectionScope(cfg) !== expectedScope) return;
     try {
       const selector = buildChatSelectorParams(parseIMessageTarget(channelId, cfg.region));
       await client.request(method, { ...selector, ...extra }, { timeoutMs: cfg.rpcTimeoutMs });
@@ -458,56 +495,75 @@ export class IMessageAdapter implements OodaMedium {
   }
 
   /** Best-effort typing bubble for the turn; the returned stop is idempotent and never throws. */
-  private startTyping(channelId: string): () => Promise<void> {
+  private startTyping(channelId: string, expectedScope: string): () => void {
     const cfg = this.cfg;
-    if (!cfg.typingIndicators || !this.client?.supports("typing")) return async () => {};
+    if (!cfg.typingIndicators || !this.client?.supports("typing")) return () => {};
     let cancel: (() => void) | undefined;
-    let stopped: Promise<void> | undefined;
+    let stopped = false;
     const refresh = () => {
-      cancel = cfg.typingRefreshMs ? startTimer(cfg.typingRefreshMs, () => {
-        void this.bestEffort("typing", channelId, { typing: true });
-        refresh();
-      }) : undefined;
+      void this.bestEffort("typing", channelId, expectedScope, { typing: true });
+      if (cfg.typingRefreshMs) cancel = startTimer(cfg.typingRefreshMs, refresh);
     };
-    void this.bestEffort("typing", channelId, { typing: true });
     refresh();
-    return () => stopped ??= (cancel?.(), this.bestEffort("typing", channelId, { typing: false }));
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      cancel?.();
+      void this.track(this.bestEffort("typing", channelId, expectedScope, { typing: false }), "iMessage typing stop failed");
+    };
   }
 
-  private async runReply(request: Dispatch, replyToMode: ReplyToMode): Promise<void> {
+  private async runReply(request: Dispatch, replyToMode: ReplyToMode, expectedScope: string): Promise<void> {
     const { principal, sessionId } = request;
     const channelId = principal.channelId;
     if (!channelId) throw new Error("iMessage turn is missing its chat");
     const reply = { replyTo: replyToMode === "off" ? undefined : principal.messageId, replyToEveryChunk: replyToMode === "all" };
-    const stopTyping = this.startTyping(channelId);
+    // A queued turn whose account or database was switched away stays pending for that scope's next connection.
+    if (await this.settledScope() !== expectedScope) {
+      this.host.logger.warn("iMessage queued turn skipped: account or database changed; it stays pending for that scope",
+        { sessionId, eventId: request.ingressEventId });
+      return;
+    }
+    const stopTyping = this.startTyping(channelId, expectedScope);
+    this.activeTurnScopes.set(sessionId, expectedScope);
     try {
       let result;
       try {
         result = await this.host.dispatchTurn(request);
       } catch (error) {
-        await stopTyping();
-        await this.send(channelId, { ...reply, text: "Could not complete this turn." }, { sessionId }).catch((sendError: unknown) =>
+        stopTyping();
+        await this.sendScoped(channelId, { ...reply, text: "Could not complete this turn." }, { sessionId }, undefined, expectedScope).catch((sendError: unknown) =>
           this.host.logger.warn("iMessage failure reply could not be delivered", { error: errorMessage(sendError) }));
         throw error;
+      } finally {
+        this.activeTurnScopes.delete(sessionId);
       }
-      await stopTyping();
+      stopTyping();
       const text = result.text || (result.aborted ? "Turn cancelled." : "");
       if (result.noReply || isSilentReply(text, request.lane) || !text.trim()) return;
-      await this.send(channelId, { ...reply, text }, { sessionId, runId: result.runId });
+      await this.sendScoped(channelId, { ...reply, text }, { sessionId, runId: result.runId }, undefined, expectedScope);
     } finally {
-      await stopTyping();
+      stopTyping();
     }
   }
 
   /** Sends text and/or a file; records intents when `source` names a session. */
   async send(target: string | IMessageTarget, message: OutboundMessage, source?: DeliverySource, signal?: AbortSignal): Promise<IMsgSendResult[]> {
+    const bound = source?.sessionId === undefined ? undefined : this.activeTurnScopes.get(source.sessionId);
+    return this.sendScoped(target, message, source, signal, bound ?? await this.settledScope(signal));
+  }
+
+  private async sendScoped(target: string | IMessageTarget, message: OutboundMessage, source: DeliverySource | undefined,
+    signal: AbortSignal | undefined, expectedScope: string): Promise<IMsgSendResult[]> {
+    // Don't build delivery intents from a provisional config that may roll back, or for another scope.
+    if (await this.settledScope(signal) !== expectedScope) throw new Error("iMessage account or database changed");
     const cfg = this.cfg;
     const parsed = typeof target === "string" ? parseIMessageTarget(target, cfg.region) : target;
     const channelId = targetChannelId(parsed);
     this.delivered.max = cfg.sentGuidCacheSize;
     return sendIMessage({
       host: this.host, cfg, signal, committed: this.delivered,
-      client: () => this.liveClient(cfg.reconnectWaitMs, signal),
+      client: () => this.liveClient(expectedScope, signal),
       echo: ({ text, file }) => this.expectEcho(file ? `file:${basename(file)}` : `text:${normalizeText(text ?? "")}`),
     }, parsed, { channelId, accountId: cfg.accountId }, message, source);
   }
@@ -533,17 +589,18 @@ export class IMessageAdapter implements OodaMedium {
   }
 
   async deliver(target: MediumDeliveryTarget, text: string, opts: MediumDeliveryOptions = {}): Promise<{ messageId?: string }> {
+    const scope = await this.settledScope(opts.signal);
     const { channelId } = await this.previewDelivery(target);
     const session = (["direct", "group"] as const)
       .map((chatType) => this.host.transcripts.getSessionByKey(imessageSessionKey(chatType, channelId)))
       .find(Boolean);
     const source = { sessionId: session?.sessionId, runId: opts.runId, operationId: opts.operationId };
     const native = isRecord(opts.native) ? opts.native : {};
-    const results = await this.send(channelId, {
+    const results = await this.sendScoped(channelId, {
       text, file: optionalString(native.file), replyTo: optionalString(native.replyTo),
       effect: optionalString(native.effect), subject: optionalString(native.subject), service: parseService(native.service),
       audio: native.audio === true,
-    }, source, opts.signal);
+    }, source, opts.signal, scope);
     return { messageId: results.find((result) => result.guid)?.guid };
   }
 
