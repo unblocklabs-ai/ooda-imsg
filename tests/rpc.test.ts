@@ -92,6 +92,28 @@ test("protocol errors are typed with disposition, retry safety and lane poisonin
   assert.equal(new IMsgRpcError("send", -32004, "x").isMutationLanePoisoned, true);
 });
 
+test("imsg's error.data diagnostic survives into the surfaced error, string or structured", async (t) => {
+  fakeImsg(t, {
+    errors: {
+      "messages.history": { code: -32602, message: "Invalid params", data: "chat_id must be an integer" },
+      "messages.search": { code: -32602, message: "Invalid params", data: { detail: "query is required", disposition: "not_started" } },
+    },
+  });
+  const { client: rpc } = client(t);
+  await rpc.start();
+
+  const history = await rpc.request("messages.history", { chat_id: 1 }).catch((error: unknown) => error);
+  assert.ok(history instanceof IMsgRpcError);
+  assert.equal(history.message, "imsg messages.history: Invalid params: chat_id must be an integer");
+  assert.equal(history.data?.detail, "chat_id must be an integer");
+  assert.equal(history.disposition, "not_started");
+
+  const search = await rpc.request("messages.search", { query: "" }).catch((error: unknown) => error);
+  assert.ok(search instanceof IMsgRpcError);
+  assert.equal(search.message, "imsg messages.search: Invalid params: query is required");
+  assert.deepEqual(search.data, { detail: "query is required", disposition: "not_started" });
+});
+
 test("timeouts and aborts distinguish not_started from may_have_completed; 0 disables the timeout", async (t) => {
   fakeImsg(t, { delays: { "chats.list": 200 } });
   const { client: rpc } = client(t);

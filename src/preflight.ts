@@ -4,6 +4,7 @@ import { HOMEBREW_IMSG_PATHS, IMsgRpcClient, resolveImsgBinary, supportsMethod, 
 import type { IMsgCapabilities } from "./types.js";
 
 export const MIN_IMSG_VERSION = "0.15.9";
+const SEMVER = /(\d+)\.(\d+)\.(\d+)/;
 
 export interface IMessageCapabilityFlags {
   watch: boolean;
@@ -53,7 +54,7 @@ export function capabilityFlags(caps: IMsgCapabilities | undefined): IMessageCap
 }
 
 export function versionAtLeast(version: string, minimum: string): boolean {
-  const parse = (value: string) => (/(\d+)\.(\d+)\.(\d+)/.exec(value) ?? []).slice(1).map(Number);
+  const parse = (value: string) => (SEMVER.exec(value) ?? []).slice(1).map(Number);
   const [a, b] = [parse(version), parse(minimum)];
   if (a.length !== 3) return false;
   for (let index = 0; index < 3; index++) if (a[index] !== b[index]) return a[index] > b[index];
@@ -88,8 +89,14 @@ export async function runIMessagePreflight(cfg: IMessageConfig, deps: IMessagePr
     }
   }
   if (caps) {
-    if (caps.version && !versionAtLeast(caps.version, MIN_IMSG_VERSION)) {
-      warnings.push(`imsg ${caps.version} is older than ${MIN_IMSG_VERSION}; upgrade for strict RPC params and bridge dispositions.`);
+    if (!caps.version) {
+      warnings.push(`imsg did not report its version; confirm it is ${MIN_IMSG_VERSION} or newer (imsg --version).`);
+    } else if (!SEMVER.test(caps.version)) {
+      warnings.push(`Could not parse imsg version "${caps.version}"; confirm it is ${MIN_IMSG_VERSION} or newer (imsg --version).`);
+    } else if (!versionAtLeast(caps.version, MIN_IMSG_VERSION)) {
+      // Older builds reject this plugin's strict RPC params (-32602) and lack bridge dispositions.
+      error = `imsg ${caps.version} is older than the required ${MIN_IMSG_VERSION}`;
+      warnings.push(`Upgrade imsg to ${MIN_IMSG_VERSION} or newer (brew upgrade steipete/tap/imsg), then restart OODA.`);
     }
     if (!caps.databaseReady) {
       warnings.push(`imsg cannot read chat.db${caps.databaseError ? ` (${caps.databaseError})` : ""}. Grant Full Disk Access to the process that runs OODA and imsg, then restart it.`);
@@ -102,7 +109,7 @@ export async function runIMessagePreflight(cfg: IMessageConfig, deps: IMessagePr
     warnings.push("Groups require a mention but mentionPatterns is empty, so no group message will start a turn. Add mentionPatterns or set requireMention: false.");
   }
   return {
-    ok: platform === "darwin" && Boolean(binaryPath) && Boolean(caps?.databaseReady),
+    ok: platform === "darwin" && Boolean(binaryPath) && Boolean(caps?.databaseReady) && !error,
     platform,
     binaryPath,
     version: caps?.version || undefined,

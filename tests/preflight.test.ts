@@ -57,7 +57,8 @@ test("missing binary, failed handshake, old version, non-macOS and mention confi
   const old = await runIMessagePreflight(cfg({ groupPolicy: "open", requireMention: true }), { platform: "linux" });
   assert.equal(old.ok, false, "imsg must run on the Messages Mac");
   assert.ok(old.warnings.some((warning) => /platform is linux/.test(warning)));
-  assert.ok(old.warnings.some((warning) => /0\.14\.2 is older than 0\.15\.9/.test(warning)));
+  assert.match(String(old.error), /imsg 0\.14\.2 is older than the required 0\.15\.9/);
+  assert.ok(old.warnings.some((warning) => /Upgrade imsg to 0\.15\.9/.test(warning)));
   assert.ok(old.warnings.some((warning) => /mentionPatterns is empty/.test(warning)));
   assert.equal(old.capabilities.send, true, "builds without a method list get the foundational methods");
   assert.equal(old.capabilities.chatsGet, false);
@@ -67,6 +68,27 @@ test("missing binary, failed handshake, old version, non-macOS and mention confi
   assert.equal(crashed.ok, false);
   assert.match(String(crashed.error), /exited/);
   assert.ok(crashed.warnings.some((warning) => /did not answer initialize\/status/.test(warning)));
+});
+
+test("an imsg older than 0.15.9 fails preflight even when the Mac is otherwise ready", async (t) => {
+  fakeImsg(t, { version: "0.15.8" });
+  const report = await runIMessagePreflight(cfg(), { platform: "darwin" });
+  assert.equal(report.database.ready, true);
+  assert.equal(report.ok, false);
+  assert.equal(report.version, "0.15.8");
+  assert.equal(report.error, "imsg 0.15.8 is older than the required 0.15.9");
+  assert.ok(report.warnings.some((warning) => /brew upgrade steipete\/tap\/imsg/.test(warning)));
+});
+
+test("an unparseable or missing imsg version warns instead of claiming it is too old", async (t) => {
+  for (const [version, pattern] of [["dev", /Could not parse imsg version "dev"/], ["", /did not report its version/]] as const) {
+    fakeImsg(t, { version });
+    const report = await runIMessagePreflight(cfg(), { platform: "darwin" });
+    assert.equal(report.error, undefined, version);
+    assert.equal(report.ok, true, version);
+    assert.ok(report.warnings.some((warning) => pattern.test(warning)), version);
+    assert.ok(!report.warnings.some((warning) => /older than|Upgrade imsg/.test(warning)), version);
+  }
 });
 
 test("versionAtLeast compares semantic versions", () => {

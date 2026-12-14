@@ -506,6 +506,16 @@ test("deliver and previewDelivery resolve aliases, honor native options and reco
   await assert.rejects(adapter.deliver({ channelId: DM_CHANNEL }, "   "), /text or file is required/);
 });
 
+test("a chat_id target split into channelId and threadId is rejected before anything is sent", async (t) => {
+  const { fake, adapter } = await adapterFixture(t);
+  const split = { channelId: "chat_id", threadId: "2" };
+  await assert.rejects(adapter.previewDelivery(split), /expected "chat_id:<id>"/);
+  await assert.rejects(adapter.deliver(split, "hello"), /expected "chat_id:<id>"/);
+  await assert.rejects(adapter.deliver({ channelId: "chat_guid:", threadId: "iMessage;+;chat777" }, "hello"), /expected "chat_guid:<guid>"/);
+  await assert.rejects(adapter.deliver({ channelId: "imessage", threadId: "+15551234567" }, "hello"), /expected "imessage:<phone or email>"/);
+  assert.deepEqual(writes(fake), [], "never sent to a handle named chat_id or imessage");
+});
+
 test("plugin registers the medium, nine tools and the imessage.preflight capability", async (t) => {
   fakeImsg(t);
   const fixture = hostFixture({ ...BASE_CONFIG });

@@ -39,6 +39,23 @@ test("parseIMessageTarget yields exactly one selector kind", () => {
   assert.throws(() => parseIMessageTarget("sms:chat_id:4"), /service prefix/);
 });
 
+test("parseIMessageTarget rejects a chat selector keyword without its value instead of treating it as a handle", () => {
+  // `chat_id:2` split upstream into channelId "chat_id" + threadId "2" must not become `{ to: "chat_id" }`.
+  for (const [raw, format] of [
+    ["chat_id", "chat_id:<id>"], ["CHAT_ID ", "chat_id:<id>"], ["chat_id:", "chat_id:<id>"], ["chat: ", "chat_id:<id>"],
+    ["chat_guid", "chat_guid:<guid>"], ["chat_guid:", "chat_guid:<guid>"],
+    ["chat_identifier", "chat_identifier:<identifier>"], ["chat_identifier:  ", "chat_identifier:<identifier>"],
+    ["imessage:chat_id", "chat_id:<id>"],
+  ]) {
+    assert.throws(() => parseIMessageTarget(raw), (error: Error) => error.message.includes(`expected "${format}"`), raw);
+  }
+  assert.deepEqual(parseIMessageTarget("chat_id:2"), { kind: "chat_id", chatId: 2 });
+  for (const raw of ["imessage", "SMS", "auto:", " imessage: "]) {
+    assert.throws(() => parseIMessageTarget(raw), /has no handle; expected "(imessage|sms|auto):<phone or email>"/, raw);
+  }
+  assert.deepEqual(parseIMessageTarget("imessage:+15551234567"), { kind: "handle", to: "+15551234567", service: "imessage" });
+});
+
 test("buildChatSelectorParams never emits mutually exclusive selectors", () => {
   assert.deepEqual(buildChatSelectorParams({ kind: "chat_id", chatId: 3 }), { chat_id: 3 });
   assert.deepEqual(buildChatSelectorParams({ kind: "chat_guid", chatGuid: "g" }), { chat_guid: "g" });

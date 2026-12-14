@@ -16,7 +16,7 @@ Tests drive a fake `imsg` (`tests/fixtures/fake-imsg.mjs`). They never touch `ch
 1. On the Mac signed in to Messages: `brew install steipete/tap/imsg`.
 2. Grant **Full Disk Access** (to read `chat.db`) and **Automation → Messages** (to send) to the process that runs OODA.
 3. Optional: run `imsg launch` to enable the IMCore bridge (requires SIP disabled). See the bridge section below.
-4. Run the `imsg_status` tool, or call the `imessage.preflight` capability, and fix anything listed in `warnings`.
+4. Run the `imsg_status` tool, or call the `imessage.preflight` capability, and fix `error` (for example, an `imsg` older than 0.15.9) and anything listed in `warnings`.
 
 `cliPath` defaults to `imsg`. A bare name is looked up on `PATH`, then in `/opt/homebrew/bin` and `/usr/local/bin`. On a non-Mac host, point `cliPath` at a wrapper that runs `imsg "$@"` on the Messages Mac over SSH. The wrapper must pass stdin/stdout through unbuffered. Set `dbPath` to read a non-default `chat.db` (passed to `imsg rpc` as `--db`).
 
@@ -79,7 +79,7 @@ Signal failures are logged and never affect message handling.
 
 ## Delivery and tools
 
-`deliver(target, text, { native })` accepts these targets: a phone or email (optionally prefixed `imessage:`, `sms:` or `auto:`), `chat_guid:…`, `chat_identifier:…`, `chat_id:N` / `chat:N`, or a bare chat GUID. `native` can include `{ file, replyTo, effect, subject, service, audio }`. Every call sends exactly one chat selector, because imsg rejects unknown or conflicting params with `-32602`. `service` (default `auto`) and `region` (default `US`) are passed only with handle targets. Set `allowSmsFallback: false` to send `auto` handles as `imessage`. SMS handles and `SMS;…` / `RCS;…` chat GUIDs always use plain `send`, never the bridge. A repeated `deliver` with an already committed `operationId` returns the cached `messageId` without posting again; after a partial failure, only the chunks that never committed are sent (in memory, sized by `sentGuidCacheSize`). Outbound intents (`in_flight` → `committed` / `failed` / `unknown`) are recorded when the target maps to a known session, and always for tool sends.
+`deliver(target, text, { native })` accepts these targets: a phone or email (optionally prefixed `imessage:`, `sms:` or `auto:`), `chat_guid:…`, `chat_identifier:…`, `chat_id:N` / `chat:N`, or a bare chat GUID. A selector must arrive as one `channelId`: a bare `chat_id` / `chat_guid` / `chat_identifier` (e.g. `chat_id:2` split into channel `chat_id` and thread `2`) is rejected, never sent as a handle. `native` can include `{ file, replyTo, effect, subject, service, audio }`. Every call sends exactly one chat selector, because imsg rejects unknown or conflicting params with `-32602`. `service` (default `auto`) and `region` (default `US`) are passed only with handle targets. Set `allowSmsFallback: false` to send `auto` handles as `imessage`. SMS handles and `SMS;…` / `RCS;…` chat GUIDs always use plain `send`, never the bridge. A repeated `deliver` with an already committed `operationId` returns the cached `messageId` without posting again; after a partial failure, only the chunks that never committed are sent (in memory, sized by `sentGuidCacheSize`). Outbound intents (`in_flight` → `committed` / `failed` / `unknown`) are recorded when the target maps to a known session, and always for tool sends.
 
 | Tool | Read-only | Notes |
 | --- | --- | --- |

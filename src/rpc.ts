@@ -24,8 +24,10 @@ export class IMsgRpcError extends Error {
   readonly method: string;
   readonly data: IMsgRpcErrorData | undefined;
 
+  /** `data.detail` (imsg's diagnostic, e.g. which param was invalid) is appended so logs see why imsg refused. */
   constructor(method: string, code: number | undefined, message: string, data?: IMsgRpcErrorData) {
-    super(`imsg ${method}: ${message}`);
+    const detail = typeof data?.detail === "string" ? data.detail.trim() : "";
+    super(`imsg ${method}: ${message}${detail && !message.includes(detail) ? `: ${detail}` : ""}`);
     this.name = "IMsgRpcError";
     this.method = method;
     this.code = code;
@@ -344,7 +346,8 @@ export class IMsgRpcClient {
       if (!isRecord(frame.error)) return entry.resolve(frame.result);
       const { code, message, data } = frame.error;
       const error = new IMsgRpcError(entry.method, typeof code === "number" ? code : undefined,
-        typeof message === "string" ? message : "request failed", isRecord(data) ? data : undefined);
+        typeof message === "string" ? message : "request failed",
+        typeof data === "string" ? { detail: data } : isRecord(data) ? data : undefined);
       if (error.isMutationLanePoisoned) {
         this.opts.logger?.warn("imsg mutation lane is busy with an unfinished send; do not resend. Later sends queue until it settles or imsg restarts.", {
           method: entry.method,

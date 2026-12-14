@@ -8,6 +8,16 @@ export type IMessageTarget =
 
 const SERVICE_PREFIX = /^(imessage|sms|auto):\s*/i;
 const CHAT_PREFIX = /^(chat_guid|chat_identifier|chat_id|chat):\s*/i;
+const CHAT_KEYWORD = /^(chat_guid|chat_identifier|chat_id|chat)$/i;
+const SERVICE_KEYWORD = /^(imessage|sms|auto):?$/i;
+const CHAT_FORMAT: Record<string, string> = {
+  chat_id: "chat_id:<id>", chat: "chat_id:<id>", chat_guid: "chat_guid:<guid>", chat_identifier: "chat_identifier:<identifier>",
+};
+
+/** A selector keyword without its value (e.g. `chat_id:2` split upstream into channel `chat_id` + thread `2`). */
+function missingChatValue(kind: string): Error {
+  return new Error(`iMessage ${kind} target has no value; expected "${CHAT_FORMAT[kind]}" as a single target`);
+}
 
 function isChatGuid(value: string): boolean {
   return value.includes(";+;") || value.includes(";-;");
@@ -41,14 +51,19 @@ export function normalizeHandle(raw: string, region = "US"): string {
 export function parseIMessageTarget(raw: string, region = "US"): IMessageTarget {
   let value = raw.trim();
   if (!value) throw new Error("iMessage target is required");
+  const bareService = SERVICE_KEYWORD.exec(value)?.[1].toLowerCase();
+  // `imessage:+1555…` split upstream into channel `imessage` + thread `+1555…`: never send to a handle named `imessage`.
+  if (bareService) throw new Error(`iMessage ${bareService} target has no handle; expected "${bareService}:<phone or email>" as a single target`);
   const service = SERVICE_PREFIX.exec(value)?.[1].toLowerCase() as IMessageService | undefined;
   if (service) value = value.slice(SERVICE_PREFIX.exec(value)![0].length).trim();
+  const keyword = CHAT_KEYWORD.exec(value)?.[1].toLowerCase();
+  if (keyword) throw missingChatValue(keyword); // Never a phone or email handle.
   const chat = CHAT_PREFIX.exec(value);
   if (chat && service) throw new Error("A service prefix applies only to a phone number or email handle");
   if (chat) {
     const kind = chat[1].toLowerCase();
     const rest = value.slice(chat[0].length).trim();
-    if (!rest) throw new Error(`iMessage ${kind} target is empty`);
+    if (!rest) throw missingChatValue(kind);
     if (kind === "chat_guid") return { kind: "chat_guid", chatGuid: rest };
     if (kind === "chat_identifier") return { kind: "chat_identifier", chatIdentifier: rest };
     if (!/^\d+$/.test(rest) || !Number.isSafeInteger(Number(rest))) throw new Error(`Invalid iMessage chat_id: ${rest}`);
