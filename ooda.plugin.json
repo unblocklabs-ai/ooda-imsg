@@ -3,5 +3,9 @@
   "name": "OODA iMessage Medium",
   "version": "0.0.5",
   "sdkApiVersion": 1,
-  "entry": "./dist/index.js"
+  "entry": "./dist/index.js",
+  "capability": {
+    "title": "iMessage",
+    "summary": "Send, edit, unsend, and react to macOS iMessages/SMS, list chats, and read iMessage conversation history on this Mac via imsg_* tools."
+  }
 }
