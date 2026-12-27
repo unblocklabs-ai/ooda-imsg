@@ -44,12 +44,13 @@ test("ingress without a GUID keys on the ROWID and account", async (t) => {
   assert.equal([...committed.keys()][0], "imessage:vera%20mini:rowid:4242");
 });
 
-test("group turns label senders, add the NO_REPLY hint, and stay silent on NO_REPLY", async (t) => {
-  const { fake, notify, dispatches, controls } = await adapterFixture(t, { allowSilentReply: true });
+test("group turns label senders, pass addressing facts, and stay silent on NO_REPLY", async (t) => {
+  const { fake, notify, dispatches, committed, controls } = await adapterFixture(t, { allowSilentReply: true });
   controls.dispatch = async () => ({ text: "NO_REPLY" });
   await notify(group({ text: "anyone up for lunch?" }));
   await until(() => dispatches.length === 1);
-  assert.match(dispatches[0].prompt, /^From: Friend \(friend@example\.com\)\nanyone up for lunch\?\n\n\[iMessage: You were not mentioned/);
+  assert.equal(dispatches[0].prompt, "From: Friend (friend@example.com)\nanyone up for lunch?");
+  assert.deepEqual(([...committed.values()][0] as { addressing?: unknown })?.addressing, { mentioned: false, allowSilentReply: true });
   assert.equal(dispatches[0].principal.chatType, "group");
   await delay(50);
   assert.deepEqual(writes(fake), []);

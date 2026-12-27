@@ -20,7 +20,8 @@ import { buildChatSelectorParams, parseIMessageTarget, targetChannelId, type IMe
 import type { IMsgMessage, IMsgSendResult } from "./types.js";
 
 const SOURCE = "ooda-imsg";
-const SILENT_REPLY_HINT = "[iMessage: You were not mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
+const LEGACY_SILENT_REPLY_HINT = "[iMessage: You were not mentioned directly. Reply NO_REPLY unless you have something genuinely useful to add.]";
+type Addressing = { mentioned: boolean; selfMention?: string; allowSilentReply: boolean };
 const REPLY_MODES: readonly ReplyToMode[] = ["all", "first", "off"];
 const SERVICES: readonly IMessageService[] = ["auto", "imessage", "sms"];
 
@@ -410,15 +411,18 @@ export class IMessageAdapter implements OodaMedium {
     const labeled = cfg.labelSenders && route.chatType === "group"
       ? `From: ${name ? `${name} (${route.senderId})` : route.senderId}\n${cleanUserText}`
       : cleanUserText;
-    const prompt = [history, labeled, route.allowSilentReply ? SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
+    const hostHandlesAddressing = (this.host.sdkMinorVersion ?? 0) >= 13;
+    const prompt = [history, labeled, !hostHandlesAddressing && route.allowSilentReply ? LEGACY_SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
+    const addressing: Addressing = { mentioned: route.mentioned, allowSilentReply: route.allowSilentReply };
     const occurredAt = Date.parse(msg.created_at ?? "");
     const { principal, sessionKey, channelId, replyToMode } = route;
     const receipt = this.host.commitIngress({
       eventKey: `imessage:${encodeURIComponent(cfg.accountId)}:${msg.guid || `rowid:${msg.id}`}`,
       sessionKey, prompt, displayText: cleanUserText, images, attachments, principal,
       occurredAt: Number.isFinite(occurredAt) ? occurredAt : undefined,
+      addressing,
       recoveryMeta: { cleanUserText, replyToMode, accountId: cfg.accountId, channelId, messageId: principal.messageId, chatType: route.chatType },
-    });
+    } as Parameters<OodaHostContext["commitIngress"]>[0] & { addressing: Addressing });
     if (!receipt.accepted) return;
     const scope = connectionScope(cfg);
     if (cfg.sendReadReceipts) void this.bestEffort("read", channelId, scope);

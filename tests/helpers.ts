@@ -107,7 +107,7 @@ export function hostFixture(pluginConfig: Record<string, unknown>, stateDir = tm
     : null;
   const host: OodaHostContext = {
     agentId: "agent", agent: "agent", agentName: "Agent", configPath: "", workspace: tmpdir(), stateDir,
-    timezone: "UTC", sdkApiVersion: 1, sdkMinorVersion: 9,
+    timezone: "UTC", sdkApiVersion: 1, sdkMinorVersion: 13,
     defaults: { thinkingLevel: "off", autoApproveRunnerPrompts: false, claudeIdleTimeoutSec: 0 },
     pluginConfig,
     logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
