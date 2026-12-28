@@ -179,10 +179,27 @@ export class IMsgRpcClient {
     return this.connected && supportsMethod(this.caps, method);
   }
 
-  async start(): Promise<IMsgCapabilities> {
+  /** Aborting `signal` kills a child that is still starting and rejects with the abort reason. */
+  async start(signal?: AbortSignal): Promise<IMsgCapabilities> {
     if (this.live) return this.caps!;
+    signal?.throwIfAborted();
     this.stopping = false;
-    await this.open();
+    const abort = () => {
+      const child = this.child;
+      if (!child) return;
+      child.kill("SIGKILL");
+      this.onExit(child, new Error("imsg rpc start was cancelled")); // Don't wait for the pipes to close.
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      await this.open();
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
+    signal?.throwIfAborted();
     this.live = true;
     this.opts.onLifecycle?.("connected", this.describe());
     return this.caps!;

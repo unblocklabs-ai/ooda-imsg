@@ -497,6 +497,7 @@ test("deliver and previewDelivery resolve aliases, honor native options and reco
     ["send", { chat_guid: DM_CHANNEL, file }],
   ]);
   assert.deepEqual(intents.map((intent) => [intent.operationId, intent.status, intent.runId]), [
+    ["turn:abc:final:imessage-plan", "failed", undefined],
     ["turn:abc:final:0", "in_flight", "run-9"], ["turn:abc:final:0", "committed", "run-9"],
     ["turn:abc:final:1", "in_flight", "run-9"], ["turn:abc:final:1", "committed", "run-9"],
   ]);

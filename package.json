@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-imsg",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "macOS iMessage/SMS medium plugin for OODA Harness over persistent imsg JSON-RPC, with durable ingress and IMCore bridge degradation",
   "license": "MIT",
   "type": "module",
@@ -42,7 +42,7 @@
     "release:check": "node scripts/check-release-version.mjs"
   },
   "dependencies": {
-    "@unblocklabs/ooda-sdk": "^0.0.44"
+    "@unblocklabs/ooda-sdk": "^0.5.3"
   },
   "devDependencies": {
     "@types/node": "22.20.5",

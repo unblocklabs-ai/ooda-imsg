@@ -114,7 +114,14 @@ export function hostFixture(pluginConfig: Record<string, unknown>, stateDir = tm
     transcripts: {
       agentId: "agent", dbPath: "", readerModuleUrl: "",
       listSessions: missing, getSession: missing, getSessionByKey: sessionFor, getConversation: () => null,
-      readActiveBranch: missing, readVisibleDelta: missing, eventsSince: missing, listOutboundIntents: missing, onCommitted: missing,
+      readActiveBranch: missing, readVisibleDelta: missing, eventsSince: missing, onCommitted: missing,
+      listOutboundIntents: ({ operationId } = {}) => [...new Map(intents.map((intent) => [intent.operationId, intent])).values()]
+        .filter((intent) => !operationId || intent.operationId === operationId)
+        .map((intent) => ({
+          intentId: intent.operationId, runId: intent.runId ?? "", sessionId: intent.sessionId, medium: intent.medium,
+          target: intent.target.channelId, status: intent.status, externalId: (intent.platformReceipt?.externalId ?? intent.platformReceipt?.messageId) as string | undefined,
+          createdAt: 0, updatedAt: 0,
+        })),
     },
     children: { onEvent: () => noop, setCardMessageId: noop },
     registerCapability: (name, impl) => { capabilities.set(name, impl); },
@@ -131,7 +138,13 @@ export function hostFixture(pluginConfig: Record<string, unknown>, stateDir = tm
       return { sessionId: input.sessionId, runId: `run-${dispatches.length}`, runner: "fixture", model: "fixture", durationMs: 0, text: "", ...result };
     },
     isSessionRunning: () => false, steerSession: missing, abortSession: missing, executeTool: missing, listTools: missing,
-    recordOutboundIntent: (intent) => { intents.push(intent); },
+    recordOutboundIntent: (intent) => {
+      const prior = intents.findLast(({ operationId }) => operationId === intent.operationId);
+      if (prior && (prior.sessionId !== intent.sessionId || (prior.runId && intent.runId && prior.runId !== intent.runId))) {
+        throw new Error(`conflicting session or run: ${intent.operationId}`); // As ooda-core does.
+      }
+      intents.push(intent);
+    },
     listPendingIngress: (medium, opts) => pendingIngress.filter((item) => medium === "imessage" && item.principal.accountId === opts?.accountId),
     get signals() {
       return controls.signals ? {

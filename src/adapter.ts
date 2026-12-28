@@ -13,7 +13,7 @@ import {
   type IMessageOrigin, type IMessageRoute,
 } from "./classify.js";
 import { expandHome, needsReconnect, normalizeIMessageConfig, type IMessageConfig, type ReplyToMode } from "./config.js";
-import { sendIMessage, type DeliverySource, type EchoExpectation, type OutboundMessage } from "./outbound.js";
+import { sendIMessage, type DeliverySource, type EchoExpectation, type OutboundMessage, type PostedChunk } from "./outbound.js";
 import { runIMessagePreflight, type IMessagePreflightReport } from "./preflight.js";
 import { IMsgRpcClient, resolveImsgBinary, type IMsgLifecycle, type SpawnImpl } from "./rpc.js";
 import { buildChatSelectorParams, parseIMessageTarget, targetChannelId, type IMessageService, type IMessageTarget } from "./targets.js";
@@ -107,6 +107,11 @@ function connectionScope(cfg: IMessageConfig): string {
   return `${cfg.accountId}\0${resolve(cfg.dbPath ?? join(homedir(), "Library/Messages/chat.db"))}`;
 }
 
+/** Short stable ID of a connection scope, safe to persist. */
+function scopeHash(scope: string): string {
+  return createHash("sha256").update(scope).digest("hex").slice(0, 16);
+}
+
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
@@ -120,10 +125,14 @@ export function parseService(value: unknown): IMessageService | undefined {
 
 export class IMessageAdapter implements OodaMedium {
   readonly id = "imessage";
+  /** Chunks are deduped against the host's persisted intents, so a repeated operation never posts twice. */
+  readonly supportsIdempotentDelivery = true;
   readonly host: OodaHostContext;
   private cfg: IMessageConfig;
   private client?: IMsgRpcClient;
   private running = false;
+  /** The latest start failed; cleared when another begins. */
+  private startFailed = false;
   /** Durable watch cursor: never past an in-flight or failed ingress. */
   private cursor?: number;
   private cursorPath?: string;
@@ -133,13 +142,16 @@ export class IMessageAdapter implements OodaMedium {
   private saving = Promise.resolve();
   private readonly spawnImpl?: SpawnImpl;
   private readonly lifecycle = new KeyedQueue();
+  /** Starts queued or connecting, so `stop()` can cancel them instead of waiting behind them. */
+  private readonly starting = new Set<AbortController>();
   private readonly ingress = new KeyedQueue();
   private readonly turns = new KeyedQueue();
   /** Ingress events queued or running in `turns`, so recovery never runs one twice. */
   private readonly queuedTurns = new Set<string>();
   private readonly pending = new Set<Promise<void>>();
   private readonly echoes = new SentEchoes();
-  private readonly delivered = new Recent<IMsgSendResult>();
+  private readonly posted = new Recent<PostedChunk>();
+  private readonly activeDeliveries = new Map<string, Promise<void>>();
   /** Set while a reconnecting reload may still roll `cfg` back; scope checks wait it out. */
   private reloading: Promise<void> | null = null;
   /** Connection scope each in-flight turn was accepted on, so its tool calls never cross accounts. */
@@ -159,21 +171,44 @@ export class IMessageAdapter implements OodaMedium {
     return this.client;
   }
 
-  start(): Promise<void> {
-    return this.lifecycle.enqueue(this.id, async () => {
-      if (this.client) return;
-      await this.connect(this.cfg);
-      this.running = true;
-      this.recoverIngress(this.cfg);
-    });
+  /** SDK 1.15: the host's durable outbox can own turn replies. */
+  private get hostOwnsReplies(): boolean { return (this.host.sdkMinorVersion ?? 0) >= 15; }
+
+  readiness(): "ready" | "connecting" | "degraded" {
+    if (this.client?.connected) return "ready";
+    return this.running || this.startFailed ? "degraded" : "connecting";
   }
 
-  /** Unsubscribes first so no new turns enter, lets in-flight turns reply, then closes imsg. */
+  /** Accepted turns, queued or running, whose reply has not settled. */
+  pendingReplies(): number { return this.queuedTurns.size; }
+
+  /** Rejects if `stop()` is called before imsg is connected. */
+  start(): Promise<void> {
+    const controller = new AbortController();
+    this.starting.add(controller);
+    return this.lifecycle.enqueue(this.id, async () => {
+      controller.signal.throwIfAborted();
+      if (this.client) return;
+      this.startFailed = false;
+      try {
+        await this.connect(this.cfg, controller.signal);
+      } catch (error) {
+        this.startFailed = !controller.signal.aborted;
+        throw error;
+      }
+      this.running = true;
+      this.recoverIngress(this.cfg);
+    }).finally(() => this.starting.delete(controller));
+  }
+
+  /** Cancels a pending start; otherwise unsubscribes first so no new turns enter, lets in-flight turns reply, then closes imsg. */
   stop(): Promise<void> {
+    for (const controller of this.starting) controller.abort(new Error("iMessage start was cancelled by stop"));
     return this.lifecycle.enqueue(this.id, async () => {
       await this.client?.unwatch();
       await this.drain(this.cfg.stopDrainTimeoutMs);
       this.running = false;
+      this.startFailed = false;
       await this.disconnect();
       await this.saving;
     });
@@ -218,7 +253,7 @@ export class IMessageAdapter implements OodaMedium {
     });
   }
 
-  private async connect(cfg: IMessageConfig): Promise<void> {
+  private async connect(cfg: IMessageConfig, signal?: AbortSignal): Promise<void> {
     await this.useCursorFor(cfg);
     const scope = connectionScope(cfg);
     const client = new IMsgRpcClient({
@@ -243,11 +278,19 @@ export class IMessageAdapter implements OodaMedium {
         const live = this.cfg;
         void this.track(this.ingest(connectionScope(live) === scope ? live : cfg, message, notification.type), "iMessage ingress handling failed");
       },
-      onLifecycle: (event, detail) => this.lifecycleSignal(event, detail),
+      onLifecycle: (event, detail) => {
+        this.lifecycleSignal(event, detail);
+        if (event === "disconnected" || !this.hostOwnsReplies) return;
+        try {
+          this.host.notifyMediumReady?.(this.id);
+        } catch (error) {
+          this.host.logger.warn("iMessage readiness notification failed", { error: errorMessage(error) });
+        }
+      },
     });
     this.client = client;
     try {
-      await client.start();
+      await client.start(signal);
     } catch (error) {
       this.client = undefined;
       await client.stop().catch(() => {});
@@ -302,8 +345,7 @@ export class IMessageAdapter implements OodaMedium {
 
   /** One cursor file per account and database, under the host state dir. */
   private async useCursorFor(cfg: IMessageConfig): Promise<void> {
-    const hash = createHash("sha256").update(connectionScope(cfg)).digest("hex").slice(0, 16);
-    const path = join(this.host.stateDir, `imessage-cursor-${hash}.json`);
+    const path = join(this.host.stateDir, `imessage-cursor-${scopeHash(connectionScope(cfg))}.json`);
     if (path === this.cursorPath) return;
     await this.saving;
     this.cursorPath = path;
@@ -535,7 +577,10 @@ export class IMessageAdapter implements OodaMedium {
     try {
       let result;
       try {
-        result = await this.host.dispatchTurn(request);
+        // The scope lets deliver() refuse a queued reply after an account or database switch.
+        result = await this.host.dispatchTurn(this.hostOwnsReplies
+          ? { ...request, reply: { owner: "host", native: { ...reply, scope: scopeHash(expectedScope) } } }
+          : request);
       } catch (error) {
         stopTyping();
         await this.sendScoped(channelId, { ...reply, text: "Could not complete this turn." }, { sessionId }, undefined, expectedScope).catch((sendError: unknown) =>
@@ -545,6 +590,8 @@ export class IMessageAdapter implements OodaMedium {
         this.activeTurnScopes.delete(sessionId);
       }
       stopTyping();
+      // Boot recovery owns an interrupted turn, and the host's outbox owns a reply it committed.
+      if (result.interrupted || result.delivery) return;
       const text = result.text || (result.aborted ? "Turn cancelled." : "");
       if (result.noReply || isSilentReply(text, request.lane) || !text.trim()) return;
       await this.sendScoped(channelId, { ...reply, text }, { sessionId, runId: result.runId }, undefined, expectedScope);
@@ -566,9 +613,9 @@ export class IMessageAdapter implements OodaMedium {
     const cfg = this.cfg;
     const parsed = typeof target === "string" ? parseIMessageTarget(target, cfg.region) : target;
     const channelId = targetChannelId(parsed);
-    this.delivered.max = cfg.sentGuidCacheSize;
+    this.posted.max = cfg.sentGuidCacheSize;
     return sendIMessage({
-      host: this.host, cfg, signal, committed: this.delivered,
+      host: this.host, cfg, signal, posted: this.posted, active: this.activeDeliveries,
       client: () => this.liveClient(expectedScope, signal),
       echo: ({ text, file }) => this.expectEcho(file ? `file:${basename(file)}` : `text:${normalizeText(text ?? "")}`),
     }, parsed, { channelId, accountId: cfg.accountId }, message, source);
@@ -595,15 +642,18 @@ export class IMessageAdapter implements OodaMedium {
   }
 
   async deliver(target: MediumDeliveryTarget, text: string, opts: MediumDeliveryOptions = {}): Promise<{ messageId?: string }> {
+    if (opts.retract) return {}; // iMessage has no drafts to remove.
     const scope = await this.settledScope(opts.signal);
+    const native = isRecord(opts.native) ? opts.native : {};
+    if (native.scope !== undefined && native.scope !== scopeHash(scope)) throw new Error("iMessage account or database changed");
     const { channelId } = await this.previewDelivery(target);
     const session = (["direct", "group"] as const)
       .map((chatType) => this.host.transcripts.getSessionByKey(imessageSessionKey(chatType, channelId)))
       .find(Boolean);
     const source = { sessionId: session?.sessionId, runId: opts.runId, operationId: opts.operationId };
-    const native = isRecord(opts.native) ? opts.native : {};
     const results = await this.sendScoped(channelId, {
       text, file: optionalString(native.file), replyTo: optionalString(native.replyTo),
+      replyToEveryChunk: native.replyToEveryChunk === true,
       effect: optionalString(native.effect), subject: optionalString(native.subject), service: parseService(native.service),
       audio: native.audio === true,
     }, source, opts.signal, scope);
